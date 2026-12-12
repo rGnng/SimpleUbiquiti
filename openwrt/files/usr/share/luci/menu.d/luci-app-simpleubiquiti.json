@@ -1,0 +1,44 @@
+{
+	"admin/services/simpleubiquiti": {
+		"title": "SimpleUbiquiti",
+		"order": 50,
+		"action": {
+			"type": "firstchild"
+		},
+		"depends": {
+			"acl": [ "luci-app-simpleubiquiti" ]
+		}
+	},
+	"admin/services/simpleubiquiti/devices": {
+		"title": "Devices",
+		"order": 10,
+		"action": {
+			"type": "view",
+			"path": "simpleubiquiti/devices"
+		}
+	},
+	"admin/services/simpleubiquiti/clients": {
+		"title": "Clients",
+		"order": 20,
+		"action": {
+			"type": "view",
+			"path": "simpleubiquiti/clients"
+		}
+	},
+	"admin/services/simpleubiquiti/wlans": {
+		"title": "Wireless",
+		"order": 30,
+		"action": {
+			"type": "view",
+			"path": "simpleubiquiti/wlans"
+		}
+	},
+	"admin/services/simpleubiquiti/firmware": {
+		"title": "Firmware",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "simpleubiquiti/firmware"
+		}
+	}
+}

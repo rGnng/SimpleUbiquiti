@@ -1,0 +1,7 @@
+config main 'config'
+	option enabled '1'
+	option inform_port '8080'
+	option rpc_port '18081'
+	option country_code '156'
+	option timezone 'CST-8'
+	option ssh_username 'ubnt'

@@ -1,0 +1,30 @@
+{
+	"luci-app-simpleubiquiti": {
+		"description": "Grant access to SimpleUbiquiti local UniFi AP controller",
+		"read": {
+			"ubus": {
+				"simpleubiquiti": [
+					"overview",
+					"preview_cfg"
+				]
+			},
+			"uci": [ "simpleubiquiti" ]
+		},
+		"write": {
+			"ubus": {
+				"simpleubiquiti": [
+					"register_device",
+					"adopt_device",
+					"provision_device",
+					"device_command",
+					"save_wlan",
+					"delete_wlan",
+					"set_client_alias",
+					"firmware_manual_check",
+					"firmware_manual_download"
+				]
+			},
+			"uci": [ "simpleubiquiti" ]
+		}
+	}
+}

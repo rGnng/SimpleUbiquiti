@@ -1,0 +1,12 @@
+#!/bin/sh
+
+RPC_PORT="$(uci -q get simpleubiquiti.config.rpc_port || echo 18081)"
+
+case "$1" in
+	list)
+		exec /usr/bin/simpleubiquiti -rpc-list
+		;;
+	call)
+		exec /usr/bin/simpleubiquiti -rpc-addr "127.0.0.1:${RPC_PORT}" -rpc-call "$2"
+		;;
+esac
