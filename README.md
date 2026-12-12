@@ -2,6 +2,8 @@
 
 Lightweight, pure-LAN UniFi device controller for OpenWrt (`24.10+`) with a native LuCI Bootstrap interface.
 
+See the [UniFi OS Server 6.0.24 protocol study](docs/unifi-6.0.24/README.md), [device catalog](docs/unifi-6.0.24/DEVICES.md) and [offline verification plan](docs/unifi-6.0.24/OFFLINE.md). Catalog entries identify hardware. Device compatibility and zero outbound traffic still require testing on the target firmware.
+
 ## Features
 
 - **Zero external Go dependencies**: Built strictly with the Go standard library (`CGO_ENABLED=0`), static single binary (~3 MB `.ipk`, ~7 MB RAM).
