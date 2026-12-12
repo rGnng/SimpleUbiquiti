@@ -12,9 +12,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"simpleubiquiti/internal/catalog"
 	"simpleubiquiti/internal/cfg"
 	"simpleubiquiti/internal/discovery"
 	"simpleubiquiti/internal/firmware"
@@ -175,31 +177,33 @@ func (s *Server) handleInform(w http.ResponseWriter, r *http.Request) {
 	_, infURL := s.informURL()
 	now := time.Now().Unix()
 
+	isNotif, _ := pkt.Payload["inform_as_notif"].(bool)
+	isReq, _ := pkt.Payload["inform_as_request"].(bool)
+
 	var respPayload map[string]any
 	dropOneOff := false
 	markProvision := false
 
 	switch {
+	case isNotif || isReq:
+		// Notification/request Informs get an idle reply without disrupting normal state transitions.
+
 	case updatedDev.AdoptionState == store.AdoptionPending && len(updatedDev.PendingAuthKey) == 32 && pkt.KeyKind == protocol.KeyKindDefault:
-		// Deliver adoption setparam encrypted with the default key until the AP switches to PendingAuthKey.
+		// Phase 1 (management-only handoff): send ONLY mgmt_cfg with the new authkey.
+		// Never transmit site WLAN secrets under the factory default key.
 		if updatedDev.LastProvisionAttempt == 0 || now-updatedDev.LastProvisionAttempt >= provisionRetryBackoffSec {
-			sysCfg, cfgver, berr := cfg.BuildSystemCfg(updatedDev, s.Store.ListWLANs(), settings)
-			if berr != nil {
-				log.Printf("build adoption cfg for %s failed: %v", updatedDev.MAC, berr)
-			} else {
-				mgmtCfg := cfg.BuildMgmtCfg(updatedDev.PendingAuthKey, cfgver, infURL, updatedDev.LEDEnabled, useGCM)
-				respPayload = map[string]any{
-					"_type":      "setparam",
-					"mgmt_cfg":   mgmtCfg,
-					"system_cfg": sysCfg,
-					"cfgversion": cfgver,
-				}
-				markProvision = true
+			bootstrapVer := "0000000000000001"
+			mgmtCfg := cfg.BuildMgmtCfg(updatedDev.PendingAuthKey, bootstrapVer, infURL, updatedDev.LEDEnabled, useGCM)
+			respPayload = map[string]any{
+				"_type":      "setparam",
+				"mgmt_cfg":   mgmtCfg,
+				"cfgversion": bootstrapVer,
 			}
+			markProvision = true
 		}
 
 	case updatedDev.AdoptionState == store.AdoptionAdopted && pkt.KeyKind != protocol.KeyKindDefault:
-		// Confirmed device using its expected key: deliver one-off command or reconcile desired config.
+		// Phase 2 / steady state: confirmed device using its expected key.
 		if cmd := s.Store.PeekCommand(pkt.Header.MAC); cmd != nil {
 			respPayload = cmd
 			dropOneOff = true
@@ -214,7 +218,7 @@ func (s *Server) handleInform(w http.ResponseWriter, r *http.Request) {
 							d.DesiredCfgVersion = cfgver
 						})
 					}
-					mgmtCfg := cfg.BuildMgmtCfg(updatedDev.AuthKey, cfgver, infURL, updatedDev.LEDEnabled, useGCM)
+					mgmtCfg := cfg.BuildMgmtCfg("", cfgver, infURL, updatedDev.LEDEnabled, useGCM)
 					respPayload = map[string]any{
 						"_type":      "setparam",
 						"mgmt_cfg":   mgmtCfg,
@@ -228,13 +232,18 @@ func (s *Server) handleInform(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if respPayload == nil {
+		interval := settings.InformInterval
+		if updatedDev.InformMinInterval > interval {
+			interval = updatedDev.InformMinInterval
+		}
 		respPayload = map[string]any{
 			"_type":    "noop",
-			"interval": settings.InformInterval,
+			"interval": interval,
 		}
 	}
+	respPayload["server_time_in_utc"] = strconv.FormatInt(time.Now().UnixMilli(), 10)
 
-	encoded, err := protocol.Encode(pkt.Header.MAC, respPayload, activeKey, useGCM, false)
+	encoded, err := protocol.EncodeWithVersion(pkt.Header.MAC, pkt.Header.PacketVersion, respPayload, activeKey, useGCM, false)
 	if err != nil {
 		http.Error(w, "encode failed", http.StatusInternalServerError)
 		return
@@ -499,11 +508,11 @@ func (s *Server) dispatchRPC(method string, params map[string]any) (any, error) 
 		var cmd map[string]any
 		switch action {
 		case "reboot":
-			cmd = map[string]any{"_type": "cmd", "cmd": "reboot", "reboot_type": "soft"}
+			cmd = map[string]any{"_type": "reboot", "reboot_type": "soft"}
 		case "locate":
-			cmd = map[string]any{"_type": "cmd", "cmd": "locate"}
+			cmd = map[string]any{"_type": "cmd", "cmd": "set-locate"}
 		case "unlocate":
-			cmd = map[string]any{"_type": "cmd", "cmd": "unlocate"}
+			cmd = map[string]any{"_type": "cmd", "cmd": "unset-locate"}
 		case "kick-sta":
 			sta := strings.ToLower(strParam(params, "sta_mac"))
 			if sta == "" {
@@ -511,8 +520,8 @@ func (s *Server) dispatchRPC(method string, params map[string]any) (any, error) 
 			}
 			cmd = map[string]any{"_type": "cmd", "cmd": "kick-sta", "mac": sta}
 		case "upgrade":
-			if !cfg.SupportsModel(dev.Model) {
-				return nil, fmt.Errorf("unsupported model %q for upgrade", dev.Model)
+			if ok, reason := catalog.SupportsProvisioning(dev.Model, dev.SysID); !ok {
+				return nil, fmt.Errorf("upgrade blocked: %s", reason)
 			}
 			fw := strParam(params, "firmware_file")
 			if fw == "" || !strings.HasSuffix(fw, ".bin") || strings.Contains(fw, "/") || strings.Contains(fw, "..") {
@@ -649,32 +658,45 @@ func (s *Server) buildOverview(lanIP, informURL string) map[string]any {
 			}
 		}
 		configSynced := d.DesiredCfgVersion == "" || d.DesiredCfgVersion == d.CfgVersion
+		provSupported, provReason := catalog.SupportsProvisioning(d.Model, d.SysID)
+		var ports []store.LivePort
+		if d.Live != nil && len(d.Live.Ports) > 0 {
+			ports = d.Live.Ports
+		}
 		devViews = append(devViews, map[string]any{
-			"mac":                d.MAC,
-			"name":               d.Name,
-			"model":              d.Model,
-			"model_display":      d.ModelDisplay,
-			"ip":                 d.IP,
-			"version":            d.Version,
-			"adopted":            d.AdoptionState == store.AdoptionAdopted,
-			"adoption_state":     d.AdoptionState,
-			"online":             online,
-			"discovered_only":    false,
-			"last_seen":          d.LastSeen,
-			"cfgversion":         d.CfgVersion,
-			"desired_cfgversion": d.DesiredCfgVersion,
-			"config_synced":      configSynced,
-			"led_enabled":        d.LEDEnabled,
-			"led_color":          d.LEDColor,
-			"led_brightness":     d.LEDBrightness,
-			"channel_2g":         d.Channel2G,
-			"channel_5g":         d.Channel5G,
-			"cpu":                cpu,
-			"mem":                mem,
-			"uptime":             uptime,
-			"client_count":       clientCount,
-			"channels":           channels,
-			"locating":           locating,
+			"mac":                 d.MAC,
+			"name":                d.Name,
+			"model":               d.Model,
+			"model_display":       d.ModelDisplay,
+			"sysid_hex":           catalog.FormatSysID(d.SysID),
+			"family":              d.Family,
+			"chipset":             d.Chipset,
+			"identity_conflict":   d.IdentityConflict,
+			"identity_note":       d.IdentityNote,
+			"provision_supported": provSupported,
+			"provision_note":      provReason,
+			"ip":                  d.IP,
+			"version":             d.Version,
+			"adopted":             d.AdoptionState == store.AdoptionAdopted,
+			"adoption_state":      d.AdoptionState,
+			"online":              online,
+			"discovered_only":     false,
+			"last_seen":           d.LastSeen,
+			"cfgversion":          d.CfgVersion,
+			"desired_cfgversion":  d.DesiredCfgVersion,
+			"config_synced":       configSynced,
+			"led_enabled":         d.LEDEnabled,
+			"led_color":           d.LEDColor,
+			"led_brightness":      d.LEDBrightness,
+			"channel_2g":          d.Channel2G,
+			"channel_5g":          d.Channel5G,
+			"cpu":                 cpu,
+			"mem":                 mem,
+			"uptime":              uptime,
+			"client_count":        clientCount,
+			"channels":            channels,
+			"ports":               ports,
+			"locating":            locating,
 		})
 	}
 
@@ -692,6 +714,9 @@ func (s *Server) buildOverview(lanIP, informURL string) map[string]any {
 				"name":            name,
 				"model":           dd.Model,
 				"model_display":   dd.ModelDisplay,
+				"sysid_hex":       dd.SysIDHex,
+				"family":          dd.Family,
+				"chipset":         dd.Chipset,
 				"ip":              dd.IP,
 				"version":         dd.Version,
 				"adopted":         false,
@@ -699,6 +724,7 @@ func (s *Server) buildOverview(lanIP, informURL string) map[string]any {
 				"online":          true,
 				"discovered_only": true,
 				"default":         dd.Default,
+				"locating":        dd.Locating,
 				"last_seen":       dd.LastSeen,
 				"client_count":    0,
 				"channels":        []string{},

@@ -209,6 +209,9 @@ func snappyCopy(out *[]byte, offset, length int) error {
 	if offset <= 0 || offset > len(*out) {
 		return fmt.Errorf("snappy invalid offset %d", offset)
 	}
+	if len(*out)+length > MaxDecodedBytes {
+		return errors.New("snappy output exceeds limit")
+	}
 	for i := 0; i < length; i++ {
 		*out = append(*out, (*out)[len(*out)-offset])
 	}
@@ -224,10 +227,19 @@ func DecodeWithKeys(raw []byte, confirmedKey, pendingKey []byte) (*Packet, error
 	if err != nil {
 		return nil, err
 	}
-	end := HeaderSize + int(h.PayloadLen)
-	if len(raw) < end {
-		return nil, fmt.Errorf("truncated payload: have %d, need %d", len(raw), end)
+	if h.Flags&FlagEncrypted == 0 {
+		return nil, errors.New("unencrypted inform rejected")
 	}
+	if h.Flags&FlagZlib != 0 && h.Flags&FlagSnappy != 0 {
+		return nil, errors.New("invalid flags: both zlib and snappy set")
+	}
+	if h.DataVersion != 1 {
+		return nil, fmt.Errorf("unsupported data version: %d", h.DataVersion)
+	}
+	if uint64(h.PayloadLen) > uint64(len(raw)-HeaderSize) {
+		return nil, fmt.Errorf("truncated payload: have %d, need %d", len(raw)-HeaderSize, h.PayloadLen)
+	}
+	end := HeaderSize + int(h.PayloadLen)
 	headerBytes := raw[:HeaderSize]
 	ciphertext := raw[HeaderSize:end]
 
@@ -292,6 +304,10 @@ func DecodeWithKeys(raw []byte, confirmedKey, pendingKey []byte) (*Packet, error
 }
 
 func Encode(mac string, payload map[string]any, authKey []byte, useGCM bool, useZlib bool) ([]byte, error) {
+	return EncodeWithVersion(mac, 0, payload, authKey, useGCM, useZlib)
+}
+
+func EncodeWithVersion(mac string, packetVersion uint32, payload map[string]any, authKey []byte, useGCM bool, useZlib bool) ([]byte, error) {
 	macBytes, err := ParseMAC(mac)
 	if err != nil {
 		return nil, err
@@ -330,7 +346,7 @@ func Encode(mac string, payload map[string]any, authKey []byte, useGCM bool, use
 
 	header := make([]byte, HeaderSize)
 	copy(header[0:4], Magic[:])
-	binary.BigEndian.PutUint32(header[4:8], 0)
+	binary.BigEndian.PutUint32(header[4:8], packetVersion)
 	copy(header[8:14], macBytes[:])
 	binary.BigEndian.PutUint16(header[14:16], flags)
 	copy(header[16:32], iv[:])

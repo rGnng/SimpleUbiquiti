@@ -47,13 +47,18 @@ return view.extend({
 			return findLive(overview, mac);
 		};
 
-		// Column 1: Name / Model
+		// Column 1: Name / Model / Hardware ID
 		o = s.option(form.Value, 'name', _('Device'));
 		o.rmempty = false;
 		o.textvalue = function(section_id) {
 			var name = uci.get('simpleubiquiti', section_id, 'name') || section_id;
 			var d = getLive(section_id);
 			var model = d ? (d.model_display || d.model || '') : '';
+			var hwMeta = [];
+			if (d && d.model && d.model !== model) hwMeta.push(d.model);
+			if (d && d.sysid_hex) hwMeta.push(d.sysid_hex);
+			if (d && d.chipset) hwMeta.push(d.chipset);
+			if (hwMeta.length) model = (model ? model + ' ' : '') + '(' + hwMeta.join(' / ') + ')';
 			return E('div', { 'data-su-cell': 'name:' + section_id }, [
 				E('strong', {}, name),
 				model ? E('br') : '',
@@ -101,20 +106,29 @@ return view.extend({
 			]);
 		};
 
-		// Column 4: Live Channels / Clients / CPU & Mem (read-only DummyValue)
-		o = s.option(form.DummyValue, '_metrics', _('Radio / Clients'));
+		// Column 4: Live Channels / Clients or Switch Ports / CPU & Mem (read-only DummyValue)
+		var formatMetrics = function(d) {
+			if (!d || !d.online) return { primary: '-', load: '' };
+			var load = (d.cpu || d.mem) ? ('CPU ' + (d.cpu || '-') + '%, Mem ' + (d.mem || '-') + '%') : '';
+			if (d.family === 'usw' && Array.isArray(d.ports) && d.ports.length) {
+				var upCount = d.ports.filter(function(p) { return p.up; }).length;
+				return { primary: upCount + '/' + d.ports.length + ' ' + _('ports up'), load: load };
+			}
+			var ch = (d.channels && d.channels.length) ? d.channels.join(', ') : '-';
+			return { primary: ch + ' (' + (d.client_count || 0) + ' ' + _('clients') + ')', load: load };
+		};
+		o = s.option(form.DummyValue, '_metrics', _('Radio / Ports'));
 		o.modalonly = false;
 		o.textvalue = function(section_id) {
 			var d = getLive(section_id);
-			if (!d || !d.online) {
+			var mInfo = formatMetrics(d);
+			if (mInfo.primary === '-') {
 				return E('div', { 'data-su-cell': 'metrics:' + section_id }, '-');
 			}
-			var ch = (d.channels && d.channels.length) ? d.channels.join(', ') : '-';
-			var load = (d.cpu || d.mem) ? ('CPU ' + (d.cpu || '-') + '%, Mem ' + (d.mem || '-') + '%') : '';
 			return E('div', { 'data-su-cell': 'metrics:' + section_id }, [
-				ch + ' (' + (d.client_count || 0) + ' ' + _('clients') + ')',
-				load ? E('br') : '',
-				load ? E('small', {}, load) : ''
+				mInfo.primary,
+				mInfo.load ? E('br') : '',
+				mInfo.load ? E('small', {}, mInfo.load) : ''
 			]);
 		};
 
@@ -379,15 +393,14 @@ return view.extend({
 					var mtCell = document.querySelector('[data-su-cell="metrics:' + sid + '"]');
 					if (mtCell) {
 						mtCell.innerHTML = '';
-						if (!d || !d.online) {
+						var mInfo = formatMetrics(d);
+						if (mInfo.primary === '-') {
 							mtCell.textContent = '-';
 						} else {
-							var ch = (d.channels && d.channels.length) ? d.channels.join(', ') : '-';
-							var load = (d.cpu || d.mem) ? ('CPU ' + (d.cpu || '-') + '%, Mem ' + (d.mem || '-') + '%') : '';
-							mtCell.appendChild(document.createTextNode(ch + ' (' + (d.client_count || 0) + ' ' + _('clients') + ')'));
-							if (load) {
+							mtCell.appendChild(document.createTextNode(mInfo.primary));
+							if (mInfo.load) {
 								mtCell.appendChild(E('br'));
-								mtCell.appendChild(E('small', {}, load));
+								mtCell.appendChild(E('small', {}, mInfo.load));
 							}
 						}
 					}

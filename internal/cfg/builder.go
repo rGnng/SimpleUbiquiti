@@ -9,19 +9,21 @@ import (
 	"strconv"
 	"strings"
 
+	"simpleubiquiti/internal/catalog"
 	"simpleubiquiti/internal/store"
 )
 
 //go:embed base_u6m.cfg
 var baseU6MCfg string
 
-// SupportsModel reports whether the embedded configuration profile supports the given AP model.
-// An empty model is allowed when a device was pre-registered before its first Inform.
+// SupportsModel reports whether the embedded configuration profile supports the given AP model and sysid.
 func SupportsModel(model string) bool {
-	m := strings.ToUpper(strings.TrimSpace(model))
-	return m == "" || m == "U6M" || m == "U6-MESH"
+	ok, _ := catalog.SupportsProvisioning(model, 0)
+	return ok
 }
 
+// BuildMgmtCfg renders the UniFi management configuration payload using bare keys
+// matching UniFi Network 10.6.109's wire format.
 func BuildMgmtCfg(authKeyHex, cfgVersion, informURL string, ledEnabled, useAESGCM bool) string {
 	led := "false"
 	if ledEnabled {
@@ -32,16 +34,18 @@ func BuildMgmtCfg(authKeyHex, cfgVersion, informURL string, ledEnabled, useAESGC
 		gcm = "true"
 	}
 	lines := []string{
-		"mgmt.is_default=false",
-		"mgmt.led_enabled=" + led,
-		"mgmt.cfgversion=" + cfgVersion,
-		"mgmt.authkey=" + strings.ToUpper(authKeyHex),
-		"mgmt.selfrun_guest_mode=pass",
-		"mgmt.capability=notif,notif-assoc-stat",
-		"mgmt.use_aes_gcm=" + gcm,
-		"mgmt.report_crash=false",
-		"mgmt.is_setup_completed=true",
-		"mgmt.servers.1.url=" + informURL,
+		"cfgversion=" + cfgVersion,
+		"led_enabled=" + led,
+		"selfrun_guest_mode=pass",
+		"capability=notif,notif-assoc-stat",
+		"use_aes_gcm=" + gcm,
+		"report_crash=false",
+	}
+	if strings.TrimSpace(authKeyHex) != "" {
+		lines = append(lines, "authkey="+strings.ToUpper(strings.TrimSpace(authKeyHex)))
+	}
+	if strings.TrimSpace(informURL) != "" {
+		lines = append(lines, "inform_url="+strings.TrimSpace(informURL))
 	}
 	return strings.Join(lines, "\n") + "\n"
 }
@@ -50,8 +54,11 @@ func BuildSystemCfg(dev *store.Device, wlans []store.WLAN, settings store.Settin
 	if dev == nil {
 		return "", "", fmt.Errorf("device is required")
 	}
-	if !SupportsModel(dev.Model) {
-		return "", "", fmt.Errorf("unsupported model %q: only U6M is currently supported", dev.Model)
+	if dev.IdentityConflict {
+		return "", "", fmt.Errorf("device identity conflict: %s", dev.IdentityNote)
+	}
+	if ok, reason := catalog.SupportsProvisioning(dev.Model, dev.SysID); !ok {
+		return "", "", fmt.Errorf("%s", reason)
 	}
 
 	var wlans2G, wlans5G []store.WLAN
@@ -248,7 +255,8 @@ func RedactSystemCfg(sysCfg string) string {
 }
 
 func isSecretKey(k string) bool {
-	return strings.HasSuffix(k, ".psk") ||
+	return k == "authkey" ||
+		strings.HasSuffix(k, ".psk") ||
 		strings.HasSuffix(k, ".password") ||
 		strings.HasSuffix(k, ".authkey") ||
 		strings.HasSuffix(k, ".key") ||

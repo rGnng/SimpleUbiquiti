@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-PKG_VER="${PKG_VER:-1.0.1-1}"
+PKG_VER="${PKG_VER:-1.0.2-1}"
 TARGET_ARCH="${1:-x86_64}"
 GOARCH="${2:-amd64}"
 

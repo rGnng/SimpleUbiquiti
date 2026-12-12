@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"simpleubiquiti/internal/catalog"
 	"simpleubiquiti/internal/protocol"
 )
 
@@ -36,6 +37,19 @@ type LiveClient struct {
 	Uptime     int64   `json:"uptime"`
 }
 
+type LivePort struct {
+	PortIdx    int     `json:"port_idx"`
+	Name       string  `json:"name"`
+	Up         bool    `json:"up"`
+	Speed      int     `json:"speed"`
+	FullDuplex bool    `json:"full_duplex"`
+	IsUplink   bool    `json:"is_uplink"`
+	PoEEnable  bool    `json:"poe_enable"`
+	PoEPower   float64 `json:"poe_power"`
+	TxBytes    int64   `json:"tx_bytes"`
+	RxBytes    int64   `json:"rx_bytes"`
+}
+
 type LiveMetrics struct {
 	CPU      string       `json:"cpu"`
 	Mem      string       `json:"mem"`
@@ -43,6 +57,7 @@ type LiveMetrics struct {
 	Locating bool         `json:"locating"`
 	Channels []string     `json:"channels"`
 	Clients  []LiveClient `json:"clients"`
+	Ports    []LivePort   `json:"ports,omitempty"`
 }
 
 type Device struct {
@@ -50,6 +65,12 @@ type Device struct {
 	Name                 string       `json:"name"`
 	Model                string       `json:"model,omitempty"`
 	ModelDisplay         string       `json:"model_display,omitempty"`
+	SysID                uint32       `json:"sysid,omitempty"`
+	Family               string       `json:"family,omitempty"`
+	Chipset              string       `json:"chipset,omitempty"`
+	IdentityConflict     bool         `json:"-"`
+	IdentityNote         string       `json:"-"`
+	InformMinInterval    int          `json:"-"`
 	IP                   string       `json:"ip,omitempty"`
 	Version              string       `json:"version,omitempty"`
 	AuthKey              string       `json:"auth_key,omitempty"`
@@ -374,6 +395,45 @@ func extractLiveMetrics(payload map[string]any) *LiveMetrics {
 		lm.Channels = append(lm.Channels, c)
 	}
 	sort.Strings(lm.Channels)
+
+	// Read-only switch port_table observation.
+	if pts, ok := payload["port_table"].([]any); ok {
+		for _, pi := range pts {
+			p, ok := pi.(map[string]any)
+			if !ok {
+				continue
+			}
+			idxF, _ := p["port_idx"].(float64)
+			speedF, _ := p["speed"].(float64)
+			txF, _ := p["tx_bytes"].(float64)
+			rxF, _ := p["rx_bytes"].(float64)
+			poePowF, _ := p["poe_power"].(float64)
+			if poePowF == 0 {
+				if ps, ok := p["poe_power"].(string); ok {
+					_, _ = fmt.Sscanf(ps, "%f", &poePowF)
+				}
+			}
+			name, _ := p["name"].(string)
+			up, _ := p["up"].(bool)
+			fdx, _ := p["full_duplex"].(bool)
+			uplink, _ := p["is_uplink"].(bool)
+			poeEn, _ := p["poe_enable"].(bool)
+			lm.Ports = append(lm.Ports, LivePort{
+				PortIdx:    int(idxF),
+				Name:       name,
+				Up:         up,
+				Speed:      int(speedF),
+				FullDuplex: fdx,
+				IsUplink:   uplink,
+				PoEEnable:  poeEn,
+				PoEPower:   poePowF,
+				TxBytes:    int64(txF),
+				RxBytes:    int64(rxF),
+			})
+		}
+		sort.Slice(lm.Ports, func(i, j int) bool { return lm.Ports[i].PortIdx < lm.Ports[j].PortIdx })
+	}
+
 	return lm
 }
 
@@ -406,7 +466,14 @@ func (s *Store) ListDevices() []*Device {
 }
 
 func (s *Store) UpsertFromInform(mac string, payload map[string]any, keyKind protocol.KeyKind, useGCM bool) (*Device, bool) {
-	live := extractLiveMetrics(payload)
+	isPartial, _ := payload["inform_as_notif"].(bool)
+	if !isPartial {
+		isPartial, _ = payload["inform_as_request"].(bool)
+	}
+	var live *LiveMetrics
+	if !isPartial {
+		live = extractLiveMetrics(payload)
+	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -431,10 +498,31 @@ func (s *Store) UpsertFromInform(mac string, payload map[string]any, keyKind pro
 	if v, _ := payload["model"].(string); v != "" {
 		d.Model = v
 	}
+	if sid := catalog.ParseSysID(payload["sysid"]); sid != 0 {
+		d.SysID = sid
+	}
+	if idRes := catalog.Identify(d.Model, d.SysID); idRes.Conflict {
+		d.IdentityConflict = true
+		d.IdentityNote = idRes.Reason
+	} else {
+		d.IdentityConflict = false
+		d.IdentityNote = ""
+		if idRes.Profile != nil {
+			d.Family = idRes.Profile.Family
+			d.Chipset = idRes.Profile.Chipset
+			if d.Model == "" {
+				d.Model = idRes.Profile.Model
+			}
+		}
+	}
 	if v, _ := payload["model_display"].(string); v != "" {
 		d.ModelDisplay = v
 	} else if d.ModelDisplay == "" {
-		d.ModelDisplay = d.Model
+		if idRes := catalog.Identify(d.Model, d.SysID); idRes.Profile != nil && idRes.Profile.SKU != "" {
+			d.ModelDisplay = idRes.Profile.SKU
+		} else {
+			d.ModelDisplay = d.Model
+		}
 	}
 	if v, _ := payload["ip"].(string); v != "" {
 		d.IP = v
@@ -444,6 +532,9 @@ func (s *Store) UpsertFromInform(mac string, payload map[string]any, keyKind pro
 	}
 	if v, _ := payload["cfgversion"].(string); v != "" {
 		d.CfgVersion = v
+	}
+	if minInt, ok := payload["inform_min_interval"].(float64); ok && minInt > 0 {
+		d.InformMinInterval = int(minInt)
 	}
 	if d.Name == "" {
 		if h, _ := payload["hostname"].(string); h != "" {
@@ -486,7 +577,9 @@ func (s *Store) UpsertFromInform(mac string, payload map[string]any, keyKind pro
 	}
 
 	d.LastSeen = time.Now().Unix()
-	d.Live = live
+	if live != nil {
+		d.Live = live
+	}
 
 	if durableChanged {
 		_ = s.saveDurableLocked()

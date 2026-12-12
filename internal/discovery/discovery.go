@@ -7,6 +7,8 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"simpleubiquiti/internal/catalog"
 )
 
 // DiscoveredDevice holds info parsed from Ubiquiti L2 Discovery (UDP 10001) TLV packets.
@@ -15,9 +17,15 @@ type DiscoveredDevice struct {
 	IP           string `json:"ip"`
 	Model        string `json:"model"`
 	ModelDisplay string `json:"model_display"`
+	SysID        uint32 `json:"sysid,omitempty"`
+	SysIDHex     string `json:"sysid_hex,omitempty"`
+	Family       string `json:"family,omitempty"`
+	Chipset      string `json:"chipset,omitempty"`
 	Hostname     string `json:"hostname"`
 	Version      string `json:"version"`
+	Uptime       uint32 `json:"uptime,omitempty"`
 	Default      bool   `json:"default"`
+	Locating     bool   `json:"locating"`
 	LastSeen     int64  `json:"last_seen"`
 }
 
@@ -103,9 +111,7 @@ func (l *Listener) probeLoop() {
 				break
 			}
 			if dev := parseDiscoveryPacket(buf[:n], src.IP.String()); dev != nil {
-				l.mu.Lock()
-				l.devices[dev.MAC] = dev
-				l.mu.Unlock()
+				l.record(dev)
 			}
 		}
 	}
@@ -137,6 +143,14 @@ func parseDiscoveryPacket(data []byte, srcIP string) *DiscoveredDevice {
 		LastSeen: time.Now().Unix(),
 	}
 
+	type ipTuple struct {
+		mac string
+		ip  string
+	}
+	var tuples []ipTuple
+	var tag03Ver, tag16Ver string
+	var tag0CModel, tag15Model string
+
 	pos := 4
 	end := 4 + payloadLen
 	for pos+3 <= end {
@@ -144,7 +158,7 @@ func parseDiscoveryPacket(data []byte, srcIP string) *DiscoveredDevice {
 		l := int(binary.BigEndian.Uint16(data[pos+1 : pos+3]))
 		pos += 3
 		if pos+l > end {
-			break
+			return nil // reject truncated/malformed TLV packet
 		}
 		val := data[pos : pos+l]
 		pos += l
@@ -156,28 +170,91 @@ func parseDiscoveryPacket(data []byte, srcIP string) *DiscoveredDevice {
 			}
 		case 0x02: // IP Info (6-byte MAC + 4-byte IP)
 			if len(val) == 10 {
-				if dev.MAC == "" {
-					dev.MAC = fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", val[0], val[1], val[2], val[3], val[4], val[5])
-				}
-				dev.IP = net.IP(val[6:10]).String()
+				ifMAC := fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x", val[0], val[1], val[2], val[3], val[4], val[5])
+				ifIP := net.IP(val[6:10]).String()
+				tuples = append(tuples, ipTuple{mac: ifMAC, ip: ifIP})
 			}
-		case 0x03: // Firmware version
-			dev.Version = string(val)
+		case 0x03: // Firmware/platform text (fallback)
+			tag03Ver = string(val)
+		case 0x0a: // Uptime (4-byte big-endian)
+			if len(val) == 4 {
+				dev.Uptime = binary.BigEndian.Uint32(val)
+			}
 		case 0x0b: // Hostname
 			dev.Hostname = string(val)
-		case 0x0c: // Model short
-			dev.Model = string(val)
+		case 0x0c: // Platform/model short (fallback)
+			tag0CModel = string(val)
+		case 0x10: // Numeric system ID (2 or 4 bytes big-endian)
+			if len(val) == 2 {
+				dev.SysID = uint32(binary.BigEndian.Uint16(val))
+			} else if len(val) == 4 {
+				dev.SysID = binary.BigEndian.Uint32(val)
+			}
 		case 0x14: // Model long / display
 			dev.ModelDisplay = string(val)
+		case 0x15: // Model code (preferred)
+			tag15Model = string(val)
+		case 0x16: // Dedicated firmware version (preferred)
+			tag16Ver = string(val)
 		case 0x17: // Default (factory reset) flag
 			if len(val) >= 1 {
 				dev.Default = val[0] != 0
 			}
+		case 0x18: // Locating flag
+			if len(val) >= 1 {
+				dev.Locating = val[0] != 0
+			}
 		}
 	}
 
+	if dev.MAC == "" && len(tuples) > 0 {
+		dev.MAC = tuples[0].mac
+	}
 	if dev.MAC == "" {
 		return nil
+	}
+
+	// Prefer IP tuple whose interface MAC matches the device MAC; otherwise first tuple.
+	matchedIP := ""
+	for _, tp := range tuples {
+		if tp.mac == dev.MAC {
+			matchedIP = tp.ip
+			break
+		}
+	}
+	if matchedIP != "" {
+		dev.IP = matchedIP
+	} else if len(tuples) > 0 && dev.IP == "" {
+		dev.IP = tuples[0].ip
+	}
+
+	if tag15Model != "" {
+		dev.Model = tag15Model
+	} else {
+		dev.Model = tag0CModel
+	}
+	if tag16Ver != "" {
+		dev.Version = tag16Ver
+	} else {
+		dev.Version = tag03Ver
+	}
+	if dev.SysID != 0 {
+		dev.SysIDHex = catalog.FormatSysID(dev.SysID)
+	}
+
+	if idRes := catalog.Identify(dev.Model, dev.SysID); idRes.Profile != nil && !idRes.Conflict {
+		dev.Family = idRes.Profile.Family
+		dev.Chipset = idRes.Profile.Chipset
+		if dev.Model == "" {
+			dev.Model = idRes.Profile.Model
+		}
+		if dev.ModelDisplay == "" {
+			if idRes.Profile.SKU != "" {
+				dev.ModelDisplay = idRes.Profile.SKU
+			} else {
+				dev.ModelDisplay = idRes.Profile.Model
+			}
+		}
 	}
 	if dev.ModelDisplay == "" {
 		dev.ModelDisplay = dev.Model
