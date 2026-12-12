@@ -16,7 +16,18 @@ import (
 	"time"
 )
 
-const ubntFWAPI = "https://fw-update.ubnt.com/api/firmware-latest"
+const (
+	ubntFWAPI        = "https://fw-update.ubnt.com/api/firmware-latest"
+	maxFirmwareBytes = 64 * 1024 * 1024
+)
+
+func isOfficialFirmwareURL(u *url.URL) bool {
+	if u == nil || u.Scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "fw-download.ubnt.com" || host == "dl.ui.com"
+}
 
 type LocalFile struct {
 	Filename string `json:"filename"`
@@ -138,8 +149,15 @@ func ManualCheck(model string) ([]RemoteFirmware, error) {
 // ManualDownload ONLY runs when explicitly invoked by a user action.
 func ManualDownload(dir, rawURL, expectedSHA256 string) (*LocalFile, string, error) {
 	u, err := url.Parse(rawURL)
-	if err != nil || u.Scheme != "https" || (u.Hostname() != "fw-download.ubnt.com" && u.Hostname() != "dl.ui.com") {
+	if err != nil || !isOfficialFirmwareURL(u) {
 		return nil, "", errors.New("refusing to download from non-official host")
+	}
+	expectedSHA256 = strings.TrimSpace(expectedSHA256)
+	if len(expectedSHA256) != 64 {
+		return nil, "", errors.New("valid 64-char sha256 digest is required")
+	}
+	if _, err := hex.DecodeString(expectedSHA256); err != nil {
+		return nil, "", errors.New("invalid hex sha256 digest")
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, "", err
@@ -151,7 +169,18 @@ func ManualDownload(dir, rawURL, expectedSHA256 string) (*LocalFile, string, err
 	safe := sanitizeName(base)
 	dest := filepath.Join(dir, safe)
 
-	client := &http.Client{Timeout: 120 * time.Second}
+	client := &http.Client{
+		Timeout: 120 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 {
+				return errors.New("too many redirects")
+			}
+			if !isOfficialFirmwareURL(req.URL) {
+				return fmt.Errorf("refusing redirect to non-official host %q", req.URL.Hostname())
+			}
+			return nil
+		},
+	}
 	req, _ := http.NewRequest("GET", rawURL, nil)
 	req.Header.Set("User-Agent", "SimpleUbiquiti-ManualDownload/1.0")
 	resp, err := client.Do(req)
@@ -169,14 +198,18 @@ func ManualDownload(dir, rawURL, expectedSHA256 string) (*LocalFile, string, err
 		return nil, "", err
 	}
 	h := sha256.New()
-	n, err := io.Copy(io.MultiWriter(f, h), resp.Body)
+	n, err := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, maxFirmwareBytes+1))
 	_ = f.Close()
 	if err != nil {
 		_ = os.Remove(tmp)
 		return nil, "", err
 	}
+	if n > maxFirmwareBytes {
+		_ = os.Remove(tmp)
+		return nil, "", errors.New("firmware file exceeds maximum allowed size")
+	}
 	actual := hex.EncodeToString(h.Sum(nil))
-	if expectedSHA256 != "" && !strings.EqualFold(actual, expectedSHA256) {
+	if !strings.EqualFold(actual, expectedSHA256) {
 		_ = os.Remove(tmp)
 		return nil, "", fmt.Errorf("sha256 mismatch: expected %s, got %s", expectedSHA256, actual)
 	}

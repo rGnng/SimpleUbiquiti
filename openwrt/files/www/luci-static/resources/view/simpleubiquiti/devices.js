@@ -77,12 +77,20 @@ return view.extend({
 		};
 
 		// Column 3: Live Status / Firmware / Uptime (read-only DummyValue)
+		var formatStatus = function(d) {
+			if (!d) return _('Offline');
+			if (d.adoption_state === 'pending') return _('Adopting...');
+			if (!d.adopted) return _('Pending Adoption');
+			if (!d.online) return _('Offline');
+			if (d.config_synced === false) return _('Applying...');
+			return _('Online');
+		};
 		o = s.option(form.DummyValue, '_status', _('Status'));
 		o.modalonly = false;
 		o.rawhtml = false;
 		o.textvalue = function(section_id) {
 			var d = getLive(section_id);
-			var statusText = !d ? _('Offline') : (!d.adopted ? _('Pending Adoption') : (d.online ? _('Online') : _('Offline')));
+			var statusText = formatStatus(d);
 			var fw = (d && d.version) ? ('FW ' + d.version) : '';
 			var up = (d && d.uptime) ? ('%t'.format(d.uptime)) : '';
 			var sub = [fw, up].filter(Boolean).join(', ');
@@ -160,22 +168,35 @@ return view.extend({
 			var extra = [
 				E('button', {
 					'class': 'btn cbi-button cbi-button-neutral',
+					'data-su-locate': section_id,
 					'click': function(ev) {
 						ev.preventDefault();
-						var act = (d && d.locating) ? 'unlocate' : 'locate';
-						callCmd(mac, act, '', '').then(function() {
-							ui.addNotification(null, E('p', act === 'locate' ? _('Locate LED enabled.') : _('Locate LED stopped.')));
+						var btn = ev.currentTarget;
+						var cur = getLive(section_id);
+						var act = (cur && cur.locating) ? 'unlocate' : 'locate';
+						callCmd(mac, act, '', '').then(function(r) {
+							if (r && r.ok) {
+								if (cur) cur.locating = (act === 'locate');
+								btn.textContent = (act === 'locate') ? _('Stop Locate') : _('Locate');
+								ui.addNotification(null, E('p', act === 'locate' ? _('Locate LED queued.') : _('Stop Locate queued.')));
+							} else {
+								ui.addNotification(null, E('p', _('Error: ') + ((r && r.error) || _('request failed'))), 'error');
+							}
 						});
 					}
-				}, _('Locate')),
+				}, (d && d.locating) ? _('Stop Locate') : _('Locate')),
 				' ',
 				E('button', {
 					'class': 'btn cbi-button cbi-button-reset',
 					'click': function(ev) {
 						ev.preventDefault();
 						if (!confirm(_('Reboot device %s?').format(mac))) return;
-						callCmd(mac, 'reboot', '', '').then(function() {
-							ui.addNotification(null, E('p', _('Reboot command queued.')));
+						callCmd(mac, 'reboot', '', '').then(function(r) {
+							if (r && r.ok) {
+								ui.addNotification(null, E('p', _('Reboot command queued.')));
+							} else {
+								ui.addNotification(null, E('p', _('Error: ') + ((r && r.error) || _('request failed'))), 'error');
+							}
 						});
 					}
 				}, _('Reboot')),
@@ -252,7 +273,12 @@ return view.extend({
 							'class': 'btn cbi-button cbi-button-action',
 							'click': function() {
 								callAdopt(d.mac).then(function(r) {
-									ui.addNotification(null, E('p', r && r.ok ? _('Adopt command queued.') : _('Error: ') + (r && r.error)));
+									if (r && r.ok) {
+										ui.addNotification(null, E('p', _('Adopt started. Refreshing device list...')));
+										window.setTimeout(function() { window.location.reload(); }, 800);
+									} else {
+										ui.addNotification(null, E('p', _('Error: ') + ((r && r.error) || _('adopt failed'))), 'error');
+									}
 								});
 							}
 						}, _('Adopt'));
@@ -317,6 +343,15 @@ return view.extend({
 		o = s.option(form.Value, 'ssh_username', _('Device SSH Username'));
 		o.default = 'ubnt';
 
+		o = s.option(form.Value, 'bind_interface', _('Management Interface'));
+		o.placeholder = 'br-lan';
+		o.rmempty = true;
+
+		o = s.option(form.Value, 'advertise_ip', _('Advertised Inform IP'));
+		o.datatype = 'ip4addr';
+		o.placeholder = 'auto';
+		o.rmempty = true;
+
 		// Background live status refresh without disturbing form edits
 		poll.add(function() {
 			return callOverview().then(function(fresh) {
@@ -326,7 +361,7 @@ return view.extend({
 					var d = findLive(overview, sec.mac);
 					var stCell = document.querySelector('[data-su-cell="status:' + sid + '"]');
 					if (stCell) {
-						var statusText = !d ? _('Offline') : (!d.adopted ? _('Pending Adoption') : (d.online ? _('Online') : _('Offline')));
+						var statusText = formatStatus(d);
 						var fw = (d && d.version) ? ('FW ' + d.version) : '';
 						var up = (d && d.uptime) ? ('%t'.format(d.uptime)) : '';
 						var sub = [fw, up].filter(Boolean).join(', ');
@@ -336,6 +371,10 @@ return view.extend({
 							stCell.appendChild(E('br'));
 							stCell.appendChild(E('small', {}, sub));
 						}
+					}
+					var locBtn = document.querySelector('[data-su-locate="' + sid + '"]');
+					if (locBtn) {
+						locBtn.textContent = (d && d.locating) ? _('Stop Locate') : _('Locate');
 					}
 					var mtCell = document.querySelector('[data-su-cell="metrics:' + sid + '"]');
 					if (mtCell) {

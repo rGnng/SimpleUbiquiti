@@ -10,6 +10,14 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"simpleubiquiti/internal/protocol"
+)
+
+const (
+	AdoptionUnadopted = "unadopted"
+	AdoptionPending   = "pending"
+	AdoptionAdopted   = "adopted"
 )
 
 type LiveClient struct {
@@ -38,26 +46,30 @@ type LiveMetrics struct {
 }
 
 type Device struct {
-	MAC               string       `json:"mac"`
-	Name              string       `json:"name"`
-	Model             string       `json:"model"`
-	ModelDisplay      string       `json:"model_display"`
-	IP                string       `json:"ip"`
-	Version           string       `json:"version"`
-	AuthKey           string       `json:"auth_key"`
-	UseAESGCM         bool         `json:"use_aes_gcm"`
-	Adopted           bool         `json:"adopted"`
-	CfgVersion        string       `json:"cfgversion"`
-	DesiredCfgVersion string       `json:"desired_cfgversion"`
-	LEDEnabled        bool         `json:"led_enabled"`
-	LEDColor          string       `json:"led_color"`
-	LEDBrightness     int          `json:"led_brightness"`
-	Channel2G         int          `json:"channel_2g"`
-	Channel5G         int          `json:"channel_5g"`
-	TxPower2G         string       `json:"txpower_2g"`
-	TxPower5G         string       `json:"txpower_5g"`
-	LastSeen          int64        `json:"last_seen"`
-	Live              *LiveMetrics `json:"-"`
+	MAC                  string       `json:"mac"`
+	Name                 string       `json:"name"`
+	Model                string       `json:"model,omitempty"`
+	ModelDisplay         string       `json:"model_display,omitempty"`
+	IP                   string       `json:"ip,omitempty"`
+	Version              string       `json:"version,omitempty"`
+	AuthKey              string       `json:"auth_key,omitempty"`
+	PendingAuthKey       string       `json:"pending_auth_key,omitempty"`
+	AdoptionState        string       `json:"adoption_state"`
+	UseAESGCM            bool         `json:"use_aes_gcm"`
+	Adopted              bool         `json:"adopted"`
+	FromUCI              bool         `json:"-"`
+	CfgVersion           string       `json:"-"`
+	DesiredCfgVersion    string       `json:"desired_cfgversion,omitempty"`
+	LEDEnabled           bool         `json:"led_enabled"`
+	LEDColor             string       `json:"led_color"`
+	LEDBrightness        int          `json:"led_brightness"`
+	Channel2G            int          `json:"channel_2g"`
+	Channel5G            int          `json:"channel_5g"`
+	TxPower2G            string       `json:"txpower_2g"`
+	TxPower5G            string       `json:"txpower_5g"`
+	LastSeen             int64        `json:"-"`
+	LastProvisionAttempt int64        `json:"-"`
+	Live                 *LiveMetrics `json:"-"`
 }
 
 type WLAN struct {
@@ -81,6 +93,37 @@ type Settings struct {
 	SSHUsername    string `json:"ssh_username"`
 	SSHSHA512      string `json:"ssh_sha512passwd"`
 	InformInterval int    `json:"inform_interval"`
+	BindInterface  string `json:"bind_interface"`
+	AdvertiseIP    string `json:"advertise_ip"`
+}
+
+type UCIDevice struct {
+	MAC           string
+	Name          string
+	AuthKey       string
+	HasLEDEnabled bool
+	LEDEnabled    bool
+	LEDColor      string
+	HasBrightness bool
+	LEDBrightness int
+	HasChannel2G  bool
+	Channel2G     int
+	HasChannel5G  bool
+	Channel5G     int
+}
+
+type UCISnapshot struct {
+	Settings Settings
+	Devices  []UCIDevice
+	WLANs    []WLAN
+}
+
+// durableState is persisted under /etc/simpleubiquiti/state.json (mode 0600).
+// It stores only durable records (device keys, adoption state, desired config,
+// client aliases) and is never written on routine Inform heartbeats.
+type durableState struct {
+	Devices       map[string]*Device     `json:"devices"`
+	ClientAliases map[string]ClientAlias `json:"client_aliases"`
 }
 
 type State struct {
@@ -93,24 +136,98 @@ type State struct {
 
 type Store struct {
 	mu       sync.RWMutex
-	path     string // lives in /tmp (tmpfs RAM)
+	path     string // durable path under /etc/simpleubiquiti/state.json (or "" for in-memory tests)
 	state    State
 	commands map[string][]map[string]any
 }
 
-func Open(path string) (*Store, error) {
+func DefaultSettings() Settings {
+	return Settings{
+		CountryCode:    "156",
+		Timezone:       "CST-8",
+		SSHUsername:    "ubnt",
+		InformInterval: 15,
+	}
+}
+
+func NormalizeMAC(mac string) string {
+	return strings.ToLower(strings.TrimSpace(mac))
+}
+
+func Open(durablePath string) (*Store, error) {
 	s := &Store{
-		path:     path,
+		path:     durablePath,
 		commands: make(map[string][]map[string]any),
 	}
-	if path != "" {
-		if data, err := os.ReadFile(path); err == nil {
-			_ = json.Unmarshal(data, &s.state)
+	if durablePath != "" {
+		data, err := os.ReadFile(durablePath)
+		if err == nil {
+			var ds durableState
+			if uerr := json.Unmarshal(data, &ds); uerr != nil {
+				return nil, fmt.Errorf("parse durable state %s: %w", durablePath, uerr)
+			}
+			s.state.Devices = ds.Devices
+			s.state.ClientAliases = ds.ClientAliases
+		} else if !os.IsNotExist(err) {
+			return nil, fmt.Errorf("read durable state %s: %w", durablePath, err)
 		}
 	}
 	s.ensureDefaults()
-	_ = s.saveLocked()
+	for mac, d := range s.state.Devices {
+		if d == nil {
+			delete(s.state.Devices, mac)
+			continue
+		}
+		d.MAC = NormalizeMAC(d.MAC)
+		if d.MAC == "" {
+			d.MAC = NormalizeMAC(mac)
+		}
+		normalizeDeviceState(d)
+	}
 	return s, nil
+}
+
+func normalizeDeviceState(d *Device) {
+	if d.LEDColor == "" {
+		d.LEDColor = "#0069d6"
+	}
+	if d.LEDBrightness < 0 || d.LEDBrightness > 100 {
+		d.LEDBrightness = 80
+	}
+	if d.TxPower2G == "" {
+		d.TxPower2G = "auto"
+	}
+	if d.TxPower5G == "" {
+		d.TxPower5G = "auto"
+	}
+	d.AuthKey = strings.ToLower(strings.TrimSpace(d.AuthKey))
+	d.PendingAuthKey = strings.ToLower(strings.TrimSpace(d.PendingAuthKey))
+	switch d.AdoptionState {
+	case AdoptionAdopted:
+		if len(d.AuthKey) == 32 {
+			d.Adopted = true
+		} else {
+			d.AdoptionState = AdoptionUnadopted
+			d.Adopted = false
+		}
+	case AdoptionPending:
+		d.Adopted = false
+		if len(d.PendingAuthKey) != 32 {
+			d.AdoptionState = AdoptionUnadopted
+		}
+	case AdoptionUnadopted:
+		d.Adopted = false
+	default:
+		if d.Adopted && len(d.AuthKey) == 32 {
+			d.AdoptionState = AdoptionAdopted
+		} else if len(d.PendingAuthKey) == 32 {
+			d.AdoptionState = AdoptionPending
+			d.Adopted = false
+		} else {
+			d.AdoptionState = AdoptionUnadopted
+			d.Adopted = false
+		}
+	}
 }
 
 func (s *Store) ensureDefaults() {
@@ -120,31 +237,53 @@ func (s *Store) ensureDefaults() {
 	if s.state.ClientAliases == nil {
 		s.state.ClientAliases = make(map[string]ClientAlias)
 	}
+	def := DefaultSettings()
 	if s.state.Settings.CountryCode == "" {
-		s.state.Settings.CountryCode = "156"
+		s.state.Settings.CountryCode = def.CountryCode
 	}
 	if s.state.Settings.Timezone == "" {
-		s.state.Settings.Timezone = "CST-8"
+		s.state.Settings.Timezone = def.Timezone
 	}
 	if s.state.Settings.SSHUsername == "" {
-		s.state.Settings.SSHUsername = "ubnt"
+		s.state.Settings.SSHUsername = def.SSHUsername
 	}
 	if s.state.Settings.InformInterval <= 0 {
-		s.state.Settings.InformInterval = 15
+		s.state.Settings.InformInterval = def.InformInterval
 	}
 	if s.state.NextWLANID <= 0 {
 		s.state.NextWLANID = 1
 	}
 }
 
-func (s *Store) saveLocked() error {
+func (s *Store) saveDurableLocked() error {
 	if s.path == "" {
 		return nil
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o755); err != nil {
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	raw, err := json.Marshal(&s.state)
+	_ = os.Chmod(dir, 0o700)
+
+	durableDevices := make(map[string]*Device)
+	for mac, d := range s.state.Devices {
+		if d == nil {
+			continue
+		}
+		// Persist only devices that are adopted, pending adoption, or came from UCI.
+		if d.AdoptionState == AdoptionUnadopted && !d.FromUCI && len(d.AuthKey) != 32 && len(d.PendingAuthKey) != 32 {
+			continue
+		}
+		cp := *d
+		cp.Live = nil
+		durableDevices[mac] = &cp
+	}
+
+	ds := durableState{
+		Devices:       durableDevices,
+		ClientAliases: s.state.ClientAliases,
+	}
+	raw, err := json.MarshalIndent(&ds, "", "  ")
 	if err != nil {
 		return err
 	}
@@ -241,7 +380,7 @@ func extractLiveMetrics(payload map[string]any) *LiveMetrics {
 func (s *Store) GetDevice(mac string) *Device {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	d, ok := s.state.Devices[strings.ToLower(mac)]
+	d, ok := s.state.Devices[NormalizeMAC(mac)]
 	if !ok {
 		return nil
 	}
@@ -257,21 +396,27 @@ func (s *Store) ListDevices() []*Device {
 		cp := *d
 		out = append(out, &cp)
 	}
-	sort.Slice(out, func(i, j int) bool { return out[i].LastSeen > out[j].LastSeen })
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].LastSeen != out[j].LastSeen {
+			return out[i].LastSeen > out[j].LastSeen
+		}
+		return out[i].MAC < out[j].MAC
+	})
 	return out
 }
 
-func (s *Store) UpsertFromInform(mac string, payload map[string]any, authKeyHex string, useGCM, adopted bool) *Device {
+func (s *Store) UpsertFromInform(mac string, payload map[string]any, keyKind protocol.KeyKind, useGCM bool) (*Device, bool) {
 	live := extractLiveMetrics(payload)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	mac = strings.ToLower(mac)
+	mac = NormalizeMAC(mac)
 	d, exists := s.state.Devices[mac]
 	if !exists {
 		d = &Device{
 			MAC:           mac,
-			AuthKey:       strings.ToLower(authKeyHex),
+			AdoptionState: AdoptionUnadopted,
+			Adopted:       false,
 			LEDColor:      "#0069d6",
 			LEDBrightness: 80,
 			TxPower2G:     "auto",
@@ -279,23 +424,23 @@ func (s *Store) UpsertFromInform(mac string, payload map[string]any, authKeyHex 
 		}
 		s.state.Devices[mac] = d
 	}
-	changedMeta := !exists
-	if v, _ := payload["model"].(string); v != "" && v != d.Model {
+
+	durableChanged := false
+	newlyConfirmed := false
+
+	if v, _ := payload["model"].(string); v != "" {
 		d.Model = v
-		changedMeta = true
 	}
 	if v, _ := payload["model_display"].(string); v != "" {
 		d.ModelDisplay = v
 	} else if d.ModelDisplay == "" {
 		d.ModelDisplay = d.Model
 	}
-	if v, _ := payload["ip"].(string); v != "" && v != d.IP {
+	if v, _ := payload["ip"].(string); v != "" {
 		d.IP = v
-		changedMeta = true
 	}
-	if v, _ := payload["version"].(string); v != "" && v != d.Version {
+	if v, _ := payload["version"].(string); v != "" {
 		d.Version = v
-		changedMeta = true
 	}
 	if v, _ := payload["cfgversion"].(string); v != "" {
 		d.CfgVersion = v
@@ -307,66 +452,171 @@ func (s *Store) UpsertFromInform(mac string, payload map[string]any, authKeyHex 
 			d.Name = mac
 		}
 	}
-	d.UseAESGCM = useGCM
-	d.Adopted = adopted
+	if d.UseAESGCM != useGCM {
+		d.UseAESGCM = useGCM
+		if d.AdoptionState != AdoptionUnadopted {
+			durableChanged = true
+		}
+	}
+
+	switch keyKind {
+	case protocol.KeyKindPending:
+		if len(d.PendingAuthKey) == 32 {
+			d.AuthKey = d.PendingAuthKey
+			d.PendingAuthKey = ""
+			d.AdoptionState = AdoptionAdopted
+			d.Adopted = true
+			d.LastProvisionAttempt = 0
+			durableChanged = true
+			newlyConfirmed = true
+		}
+	case protocol.KeyKindConfirmed:
+		if d.AdoptionState != AdoptionAdopted || !d.Adopted || d.PendingAuthKey != "" {
+			d.AdoptionState = AdoptionAdopted
+			d.Adopted = true
+			d.PendingAuthKey = ""
+			durableChanged = true
+		}
+	case protocol.KeyKindDefault:
+		// Never clear pending adoption state or confirmed keys on default-key Inform.
+		if d.AdoptionState == "" {
+			d.AdoptionState = AdoptionUnadopted
+			d.Adopted = false
+		}
+	}
+
 	d.LastSeen = time.Now().Unix()
 	d.Live = live
 
-	if changedMeta {
-		_ = s.saveLocked()
+	if durableChanged {
+		_ = s.saveDurableLocked()
 	}
 	cp := *d
-	return &cp
+	return &cp, newlyConfirmed
 }
 
-func (s *Store) RegisterDevice(mac, authKeyHex, name, ip string, useGCM bool) *Device {
+// StartAdoption persists a pending adoption key before delivering setparam to the AP.
+func (s *Store) StartAdoption(mac, newKeyHex, desiredCfgVer string) (*Device, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	mac = strings.ToLower(strings.TrimSpace(mac))
-	d, ok := s.state.Devices[mac]
+	m := NormalizeMAC(mac)
+	d, ok := s.state.Devices[m]
 	if !ok {
-		d = &Device{MAC: mac, LEDColor: "#0069d6", LEDBrightness: 80, TxPower2G: "auto", TxPower5G: "auto"}
-		s.state.Devices[mac] = d
+		return nil, fmt.Errorf("device not found")
+	}
+	prevPending := d.PendingAuthKey
+	prevState := d.AdoptionState
+	prevAdopted := d.Adopted
+	prevDesired := d.DesiredCfgVersion
+
+	d.PendingAuthKey = strings.ToLower(strings.TrimSpace(newKeyHex))
+	d.AdoptionState = AdoptionPending
+	d.Adopted = false
+	d.DesiredCfgVersion = desiredCfgVer
+	d.LastProvisionAttempt = 0
+
+	if err := s.saveDurableLocked(); err != nil {
+		d.PendingAuthKey = prevPending
+		d.AdoptionState = prevState
+		d.Adopted = prevAdopted
+		d.DesiredCfgVersion = prevDesired
+		return nil, fmt.Errorf("persist pending adoption key: %w", err)
+	}
+	cp := *d
+	return &cp, nil
+}
+
+func (s *Store) RegisterDevice(mac, authKeyHex, name, ip string, useGCM bool) (*Device, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := NormalizeMAC(mac)
+	d, ok := s.state.Devices[m]
+	if !ok {
+		d = &Device{
+			MAC:           m,
+			LEDColor:      "#0069d6",
+			LEDBrightness: 80,
+			TxPower2G:     "auto",
+			TxPower5G:     "auto",
+		}
+		s.state.Devices[m] = d
 	}
 	d.AuthKey = strings.ToLower(strings.TrimSpace(authKeyHex))
+	d.PendingAuthKey = ""
 	d.UseAESGCM = useGCM
+	d.AdoptionState = AdoptionAdopted
 	d.Adopted = true
 	if name != "" {
 		d.Name = name
 	} else if d.Name == "" {
-		d.Name = mac
+		d.Name = m
 	}
 	if ip != "" {
 		d.IP = ip
 	}
-	_ = s.saveLocked()
+	if err := s.saveDurableLocked(); err != nil {
+		return nil, err
+	}
 	cp := *d
-	return &cp
+	return &cp, nil
 }
 
-func (s *Store) UpdateDeviceConfig(mac string, fn func(*Device)) bool {
+func (s *Store) UpdateDeviceConfig(mac string, fn func(*Device)) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	d, ok := s.state.Devices[strings.ToLower(mac)]
+	d, ok := s.state.Devices[NormalizeMAC(mac)]
 	if !ok {
-		return false
+		return false, nil
 	}
 	fn(d)
-	_ = s.saveLocked()
-	return true
+	normalizeDeviceState(d)
+	if err := s.saveDurableLocked(); err != nil {
+		return true, err
+	}
+	return true, nil
+}
+
+func (s *Store) MarkProvisionAttempt(mac string, ts int64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if d, ok := s.state.Devices[NormalizeMAC(mac)]; ok {
+		d.LastProvisionAttempt = ts
+	}
 }
 
 func (s *Store) EnqueueCommand(mac string, cmd map[string]any) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m := strings.ToLower(mac)
+	m := NormalizeMAC(mac)
 	s.commands[m] = append(s.commands[m], cmd)
+}
+
+func (s *Store) PeekCommand(mac string) map[string]any {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	q := s.commands[NormalizeMAC(mac)]
+	if len(q) == 0 {
+		return nil
+	}
+	return q[0]
+}
+
+func (s *Store) DropCommand(mac string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := NormalizeMAC(mac)
+	q := s.commands[m]
+	if len(q) <= 1 {
+		delete(s.commands, m)
+	} else {
+		s.commands[m] = q[1:]
+	}
 }
 
 func (s *Store) PopCommand(mac string) map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m := strings.ToLower(mac)
+	m := NormalizeMAC(mac)
 	q := s.commands[m]
 	if len(q) == 0 {
 		return nil
@@ -395,7 +645,6 @@ func (s *Store) SaveWLAN(w WLAN) WLAN {
 		for i := range s.state.WLANs {
 			if s.state.WLANs[i].ID == w.ID {
 				s.state.WLANs[i] = w
-				_ = s.saveLocked()
 				return w
 			}
 		}
@@ -403,7 +652,6 @@ func (s *Store) SaveWLAN(w WLAN) WLAN {
 	w.ID = s.state.NextWLANID
 	s.state.NextWLANID++
 	s.state.WLANs = append(s.state.WLANs, w)
-	_ = s.saveLocked()
 	return w
 }
 
@@ -417,7 +665,6 @@ func (s *Store) DeleteWLAN(id int) {
 		}
 	}
 	s.state.WLANs = out
-	_ = s.saveLocked()
 }
 
 func (s *Store) GetAliases() map[string]ClientAlias {
@@ -430,16 +677,16 @@ func (s *Store) GetAliases() map[string]ClientAlias {
 	return out
 }
 
-func (s *Store) SetAlias(mac, alias, note string) {
+func (s *Store) SetAlias(mac, alias, note string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m := strings.ToLower(mac)
+	m := NormalizeMAC(mac)
 	if alias == "" && note == "" {
 		delete(s.state.ClientAliases, m)
 	} else {
 		s.state.ClientAliases[m] = ClientAlias{Alias: alias, Note: note}
 	}
-	_ = s.saveLocked()
+	return s.saveDurableLocked()
 }
 
 func (s *Store) GetSettings() Settings {
@@ -452,7 +699,6 @@ func (s *Store) UpdateSettings(fn func(*Settings)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	fn(&s.state.Settings)
-	_ = s.saveLocked()
 }
 
 func (s *Store) ReplaceWLANs(wlans []WLAN) {
@@ -467,5 +713,125 @@ func (s *Store) ReplaceWLANs(wlans []WLAN) {
 		}
 	}
 	s.state.NextWLANID = maxID + 1
-	_ = s.saveLocked()
+}
+
+// ApplyUCISnapshot atomically replaces settings, WLANs (including 0 WLANs),
+// and reconciles UCI-managed devices while preserving live telemetry and
+// durable adoption keys.
+func (s *Store) ApplyUCISnapshot(snap UCISnapshot) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.state.Settings = snap.Settings
+	s.state.WLANs = make([]WLAN, len(snap.WLANs))
+	copy(s.state.WLANs, snap.WLANs)
+	maxID := 0
+	for _, w := range snap.WLANs {
+		if w.ID > maxID {
+			maxID = w.ID
+		}
+	}
+	s.state.NextWLANID = maxID + 1
+
+	seenUCI := make(map[string]bool, len(snap.Devices))
+	durableChanged := false
+
+	for _, ud := range snap.Devices {
+		m := NormalizeMAC(ud.MAC)
+		if m == "" {
+			continue
+		}
+		seenUCI[m] = true
+		d, exists := s.state.Devices[m]
+		if !exists {
+			d = &Device{
+				MAC:           m,
+				AdoptionState: AdoptionUnadopted,
+				UseAESGCM:     true,
+				LEDColor:      "#0069d6",
+				LEDBrightness: 80,
+				TxPower2G:     "auto",
+				TxPower5G:     "auto",
+			}
+			s.state.Devices[m] = d
+			durableChanged = true
+		}
+		d.FromUCI = true
+		if ud.Name != "" && d.Name != ud.Name {
+			d.Name = ud.Name
+			durableChanged = true
+		} else if d.Name == "" {
+			d.Name = m
+		}
+		if len(ud.AuthKey) == 32 && d.AuthKey != ud.AuthKey {
+			d.AuthKey = ud.AuthKey
+			d.PendingAuthKey = ""
+			d.AdoptionState = AdoptionAdopted
+			d.Adopted = true
+			durableChanged = true
+		} else if len(d.AuthKey) == 32 && d.AdoptionState != AdoptionPending {
+			d.AdoptionState = AdoptionAdopted
+			d.Adopted = true
+		}
+
+		newLEDEnabled := false
+		if ud.HasLEDEnabled {
+			newLEDEnabled = ud.LEDEnabled
+		}
+		if d.LEDEnabled != newLEDEnabled {
+			d.LEDEnabled = newLEDEnabled
+			durableChanged = true
+		}
+
+		newLEDColor := "#0069d6"
+		if ud.LEDColor != "" {
+			newLEDColor = ud.LEDColor
+		}
+		if d.LEDColor != newLEDColor {
+			d.LEDColor = newLEDColor
+			durableChanged = true
+		}
+
+		newBright := 80
+		if ud.HasBrightness {
+			newBright = ud.LEDBrightness
+		}
+		if d.LEDBrightness != newBright {
+			d.LEDBrightness = newBright
+			durableChanged = true
+		}
+
+		newCh2 := 0
+		if ud.HasChannel2G {
+			newCh2 = ud.Channel2G
+		}
+		if d.Channel2G != newCh2 {
+			d.Channel2G = newCh2
+			durableChanged = true
+		}
+
+		newCh5 := 0
+		if ud.HasChannel5G {
+			newCh5 = ud.Channel5G
+		}
+		if d.Channel5G != newCh5 {
+			d.Channel5G = newCh5
+			durableChanged = true
+		}
+		normalizeDeviceState(d)
+	}
+
+	// Reconcile devices removed from UCI.
+	for m, d := range s.state.Devices {
+		if d.FromUCI && !seenUCI[m] {
+			delete(s.state.Devices, m)
+			delete(s.commands, m)
+			durableChanged = true
+		}
+	}
+
+	if durableChanged {
+		return s.saveDurableLocked()
+	}
+	return nil
 }

@@ -17,11 +17,20 @@ import (
 )
 
 const (
-	HeaderSize    = 40
-	FlagEncrypted = 0x01
-	FlagZlib      = 0x02
-	FlagSnappy    = 0x04
-	FlagAESGCM    = 0x08
+	HeaderSize      = 40
+	MaxDecodedBytes = 4 * 1024 * 1024
+	FlagEncrypted   = 0x01
+	FlagZlib        = 0x02
+	FlagSnappy      = 0x04
+	FlagAESGCM      = 0x08
+)
+
+type KeyKind int
+
+const (
+	KeyKindDefault KeyKind = iota
+	KeyKindConfirmed
+	KeyKindPending
 )
 
 var (
@@ -43,6 +52,7 @@ type Packet struct {
 	Header         Header
 	Payload        map[string]any
 	UsedDefaultKey bool
+	KeyKind        KeyKind
 }
 
 func FormatMAC(b [6]byte) string {
@@ -128,7 +138,7 @@ func snappyDecompress(src []byte) ([]byte, error) {
 			return nil, errors.New("snappy varint overflow")
 		}
 	}
-	if uncompLen > 16*1024*1024 {
+	if uncompLen > MaxDecodedBytes {
 		return nil, errors.New("snappy payload too large")
 	}
 	out := make([]byte, 0, int(uncompLen))
@@ -206,6 +216,10 @@ func snappyCopy(out *[]byte, offset, length int) error {
 }
 
 func Decode(raw []byte, authKey []byte) (*Packet, error) {
+	return DecodeWithKeys(raw, authKey, nil)
+}
+
+func DecodeWithKeys(raw []byte, confirmedKey, pendingKey []byte) (*Packet, error) {
 	h, err := ParseHeader(raw)
 	if err != nil {
 		return nil, err
@@ -218,22 +232,25 @@ func Decode(raw []byte, authKey []byte) (*Packet, error) {
 	ciphertext := raw[HeaderSize:end]
 
 	type keyAttempt struct {
-		key       []byte
-		isDefault bool
+		key  []byte
+		kind KeyKind
 	}
 	var attempts []keyAttempt
-	if len(authKey) == 16 {
-		attempts = append(attempts, keyAttempt{key: authKey, isDefault: false})
+	if len(pendingKey) == 16 {
+		attempts = append(attempts, keyAttempt{key: pendingKey, kind: KeyKindPending})
 	}
-	attempts = append(attempts, keyAttempt{key: DefaultAuthKey[:], isDefault: true})
+	if len(confirmedKey) == 16 {
+		attempts = append(attempts, keyAttempt{key: confirmedKey, kind: KeyKindConfirmed})
+	}
+	attempts = append(attempts, keyAttempt{key: DefaultAuthKey[:], kind: KeyKindDefault})
 
 	var plain []byte
-	var usedDefault bool
+	var matchedKind KeyKind
 	var lastErr error
 	for _, a := range attempts {
 		plain, lastErr = decryptPayload(headerBytes, ciphertext, h.Flags, h.IV, a.key)
 		if lastErr == nil {
-			usedDefault = a.isDefault
+			matchedKind = a.kind
 			break
 		}
 	}
@@ -246,10 +263,14 @@ func Decode(raw []byte, authKey []byte) (*Packet, error) {
 		if err != nil {
 			return nil, err
 		}
-		plain, err = io.ReadAll(zr)
+		limited := io.LimitReader(zr, MaxDecodedBytes+1)
+		plain, err = io.ReadAll(limited)
 		_ = zr.Close()
 		if err != nil {
 			return nil, err
+		}
+		if len(plain) > MaxDecodedBytes {
+			return nil, errors.New("zlib payload too large")
 		}
 	} else if h.Flags&FlagSnappy != 0 {
 		plain, err = snappyDecompress(plain)
@@ -265,7 +286,8 @@ func Decode(raw []byte, authKey []byte) (*Packet, error) {
 	return &Packet{
 		Header:         h,
 		Payload:        payload,
-		UsedDefaultKey: usedDefault,
+		UsedDefaultKey: matchedKind == KeyKindDefault,
+		KeyKind:        matchedKind,
 	}, nil
 }
 

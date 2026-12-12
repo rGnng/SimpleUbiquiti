@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-PKG_VER="1.0.0-1"
+PKG_VER="${PKG_VER:-1.0.1-1}"
 TARGET_ARCH="${1:-x86_64}"
 GOARCH="${2:-amd64}"
 
@@ -12,6 +12,17 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 
 mkdir -p "$OUT_DIR"
 
+tar_root_czf() {
+	local base_dir="$1"
+	local out_tar="$2"
+	shift 2
+	if tar --version 2>/dev/null | grep -qi "GNU tar"; then
+		tar --format=ustar --owner=0 --group=0 --numeric-owner -C "$base_dir" -czf "$out_tar" "$@"
+	else
+		COPYFILE_DISABLE=1 tar --format ustar --uid 0 --gid 0 --uname root --gname root -C "$base_dir" -czf "$out_tar" "$@"
+	fi
+}
+
 build_ipk() {
 	local data_dir="$1"
 	local ctrl_dir="$2"
@@ -19,9 +30,9 @@ build_ipk() {
 	local stage="${WORK_DIR}/stage_$(basename "$out_file")"
 	mkdir -p "$stage"
 	printf "2.0\n" > "${stage}/debian-binary"
-	COPYFILE_DISABLE=1 tar --format ustar -C "${data_dir}" -czf "${stage}/data.tar.gz" .
-	COPYFILE_DISABLE=1 tar --format ustar -C "${ctrl_dir}" -czf "${stage}/control.tar.gz" .
-	COPYFILE_DISABLE=1 tar --format ustar -C "${stage}" -czf "${out_file}" ./debian-binary ./control.tar.gz ./data.tar.gz
+	tar_root_czf "${data_dir}" "${stage}/data.tar.gz" .
+	tar_root_czf "${ctrl_dir}" "${stage}/control.tar.gz" .
+	tar_root_czf "${stage}" "${out_file}" ./debian-binary ./control.tar.gz ./data.tar.gz
 	ls -lh "${out_file}"
 }
 
@@ -46,7 +57,7 @@ cp "${ROOT_DIR}/openwrt/files/etc/init.d/simpleubiquiti" "${BIN_DATA}/etc/init.d
 cp "${ROOT_DIR}/openwrt/files/usr/libexec/rpcd/simpleubiquiti" "${BIN_DATA}/usr/libexec/rpcd/simpleubiquiti"
 
 chmod 0755 "${BIN_DATA}/usr/bin/simpleubiquiti" "${BIN_DATA}/etc/init.d/simpleubiquiti" "${BIN_DATA}/usr/libexec/rpcd/simpleubiquiti"
-chmod 0644 "${BIN_DATA}/etc/config/simpleubiquiti"
+chmod 0600 "${BIN_DATA}/etc/config/simpleubiquiti"
 
 BIN_SIZE="$(du -sk "$BIN_DATA" | awk '{print $1}')"
 cat > "${BIN_CTRL}/control" <<EOF
@@ -66,6 +77,10 @@ EOF
 cat > "${BIN_CTRL}/postinst" <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
+mkdir -p /etc/simpleubiquiti /tmp/simpleubiquiti/firmware
+chmod 0700 /etc/simpleubiquiti
+[ -f /etc/config/simpleubiquiti ] && chown root:root /etc/config/simpleubiquiti && chmod 0600 /etc/config/simpleubiquiti
+[ -f /etc/simpleubiquiti/state.json ] && chown root:root /etc/simpleubiquiti/state.json && chmod 0600 /etc/simpleubiquiti/state.json
 chmod 0755 /usr/bin/simpleubiquiti /etc/init.d/simpleubiquiti /usr/libexec/rpcd/simpleubiquiti
 /etc/init.d/rpcd restart >/dev/null 2>&1 || true
 /etc/init.d/simpleubiquiti enable >/dev/null 2>&1 || true
@@ -78,7 +93,9 @@ cat > "${BIN_CTRL}/prerm" <<'EOF'
 #!/bin/sh
 [ -n "${IPKG_INSTROOT}" ] && exit 0
 /etc/init.d/simpleubiquiti stop >/dev/null 2>&1 || true
-/etc/init.d/simpleubiquiti disable >/dev/null 2>&1 || true
+if [ "${1:-remove}" != "upgrade" ]; then
+	/etc/init.d/simpleubiquiti disable >/dev/null 2>&1 || true
+fi
 exit 0
 EOF
 chmod 0755 "${BIN_CTRL}/prerm"

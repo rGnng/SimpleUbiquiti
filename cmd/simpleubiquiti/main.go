@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"strings"
 	"syscall"
 	"time"
 
@@ -38,9 +39,9 @@ func main() {
 	informAddr := flag.String("inform-addr", "0.0.0.0:8080", "LAN inform listen address")
 	informPort := flag.Int("inform-port", 8080, "Inform port advertised to APs")
 	rpcAddr := flag.String("rpc-addr", "127.0.0.1:18081", "Loopback-only management RPC address")
-	statePath := flag.String("state", "/tmp/simpleubiquiti/state.json", "In-memory tmpfs runtime state path")
+	statePath := flag.String("state", "/etc/simpleubiquiti/state.json", "Durable controller state path (keys, adoption, aliases)")
 	uciPath := flag.String("uci", "/etc/config/simpleubiquiti", "OpenWrt UCI config file path")
-	fwDir := flag.String("fw-dir", "/tmp/simpleubiquiti/firmware", "Local firmware cache directory")
+	fwDir := flag.String("fw-dir", "/tmp/simpleubiquiti/firmware", "Ephemeral local firmware cache directory")
 
 	rpcList := flag.Bool("rpc-list", false, "Print OpenWrt rpcd method schema and exit")
 	rpcCall := flag.String("rpc-call", "", "Forward an rpcd call from stdin to the local daemon")
@@ -71,9 +72,11 @@ func main() {
 
 	st, err := store.Open(*statePath)
 	if err != nil {
-		log.Fatalf("open state failed: %v", err)
+		log.Fatalf("open durable state failed: %v", err)
 	}
-	if err := uci.SyncFromUCI(*uciPath, st); err == nil {
+	if err := uci.SyncFromUCI(*uciPath, st); err != nil {
+		log.Printf("Initial UCI sync warning (%s): %v", *uciPath, err)
+	} else {
 		log.Printf("Loaded UCI config from %s", *uciPath)
 	}
 
@@ -84,6 +87,7 @@ func main() {
 		Store:       st,
 		Discovery:   disc,
 		FirmwareDir: *fwDir,
+		UCIPath:     *uciPath,
 		InformPort:  *informPort,
 	}
 
@@ -92,23 +96,48 @@ func main() {
 	go func() {
 		for range sighup {
 			if err := uci.SyncFromUCI(*uciPath, st); err != nil {
-				log.Printf("UCI reload failed: %v", err)
+				log.Printf("UCI reload failed (preserving last valid settings): %v", err)
 			} else {
 				n := srv.AutoProvisionChanged()
-				log.Printf("Reloaded UCI config from %s (auto-provision queued for %d device(s))", *uciPath, n)
+				log.Printf("Reloaded UCI config from %s (reconcile marked for %d device(s))", *uciPath, n)
 			}
 		}
 	}()
 
+	rpcHTTP := &http.Server{
+		Addr:              *rpcAddr,
+		Handler:           srv.LocalAPIHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      130 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	go func() {
 		log.Printf("SimpleUbiquiti loopback RPC listening on %s", *rpcAddr)
-		if err := http.ListenAndServe(*rpcAddr, srv.LocalAPIHandler()); err != nil {
+		if err := rpcHTTP.ListenAndServe(); err != nil {
 			log.Fatalf("rpc server failed: %v", err)
 		}
 	}()
 
-	log.Printf("SimpleUbiquiti LAN inform listening on %s (zero telemetry)", *informAddr)
-	if err := http.ListenAndServe(*informAddr, srv.InformHandler()); err != nil {
+	listenAddr := *informAddr
+	if strings.HasPrefix(listenAddr, "0.0.0.0:") {
+		if bindIf := st.GetSettings().BindInterface; bindIf != "" {
+			if ip := server.DetectInterfaceIP(bindIf); ip != "" {
+				listenAddr = ip + strings.TrimPrefix(listenAddr, "0.0.0.0")
+			}
+		}
+	}
+
+	informHTTP := &http.Server{
+		Addr:              listenAddr,
+		Handler:           srv.InformHandler(),
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	log.Printf("SimpleUbiquiti LAN inform listening on %s (advertised %s:%d, durable state %s)", listenAddr, srv.ResolveAdvertisedIP(), *informPort, *statePath)
+	if err := informHTTP.ListenAndServe(); err != nil {
 		log.Fatalf("inform server failed: %v", err)
 	}
 	fmt.Println("exited")
