@@ -41,7 +41,7 @@ build_ipk() {
 # ---------------------------------------------------------------------------
 echo "==> Cross-compiling simpleubiquiti for linux/${GOARCH} (${TARGET_ARCH})..."
 (
-	cd "$ROOT_DIR"
+	cd "$ROOT_DIR/controller/backend"
 	CGO_ENABLED=0 GOOS=linux GOARCH="$GOARCH" GOARM="${GOARM:-}" GOMIPS="${GOMIPS:-}" \
 		go build -trimpath -ldflags="-s -w" \
 		-o "${WORK_DIR}/simpleubiquiti" ./cmd/simpleubiquiti
